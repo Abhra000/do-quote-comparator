@@ -456,7 +456,7 @@ function inr(n) {                      // 100000000 -> "INR 10 Cr"; 750000 -> "I
 }
 const ded = n => (n == null ? null : n === 0 ? "Nil" : "INR " + new Intl.NumberFormat("en-IN").format(n));
 function date(s) {
-  if (!s) return null; s = s.trim().replace(/(\d)\s*(st|nd|rd|th)\b/gi, "$1").replace(/\s*,\s*/g, " ").replace(/\s+/g, " ");
+  if (!s) return null; s = s.trim().replace(/(\d)\s*(st|nd|rd|th)\b/gi, "$1").replace(/\s*,\s*/g, " ").replace(/\s*\/\s*/g, "/").replace(/\s+/g, " ");
   const y2 = s.match(/^(\d{1,2}) ([A-Za-z]{3,9}) (\d{2})$/); if (y2) s = `${y2[1]} ${y2[2]} 20${y2[3]}`;
   let m = s.match(/^(\d{1,2})[- ]?([A-Za-z]{3,9})[- ,]?(\d{4})$/); if (m) return `${m[1].padStart(2,"0")}-${MON[m[2].toLowerCase()]||m[2]}-${m[3]}`;
   m = s.match(/^([A-Za-z]{3,9}) (\d{1,2}),?\s?(\d{4})$/); if (m) return `${m[2].padStart(2,"0")}-${MON[m[1].toLowerCase()]||m[1]}-${m[3]}`;
@@ -661,6 +661,9 @@ function bajaj(t) {
 function fixNums(t) {                 // "INR 1 , 0 0 0,000" -> "INR 1,000,000"; "1 0%" -> "10%"
   return t.replace(/(?<!,\d{2})(\d) (?=\d)/g, "$1").replace(/(\d)\s*,\s*(?=\d)/g, "$1,").replace(/(\d) (st|nd|rd|th)\b/g, "$1$2").replace(/(\d) (?=%)/g, "$1");
 }
+function fixSplits(s) {               // fix pdf.js word-split artifacts: "A dditional P remium" -> "Additional Premium"
+  return s.replace(/\b([A-Z]) ([a-z]{2,})/g, "$1$2");   // single capital + space + lowercase continuation -> rejoin
+}
 function limText(s, lol) {            // "Policy Limit" / "50% Policy Limit" / "10% of LOL" / "INR 5,000,000"
   s = (s || "").trim();
   let m = s.match(/(\d+(?:\.\d+)?)\s*%\s*(?:of\s*)?(?:Policy Limits?|LOL|LOI|limit)/i); if (m) return pctOfLoi(+m[1], lol);
@@ -783,46 +786,83 @@ function tatasme(t0) {
 /* ---------- Tata AIG quote sheet ---------- */
 function tata(t0) {
   const t = fixNums(t0), v = {}, iss = [];
+  const isIC = /INSURANCE COVERS/i.test(t);  // Hi-Tech / INSURANCE COVERS table format
   const insured = get(t, /POLICY HOLDER:\s*(.+)/);
   v.mailing_address = get(t, /\nADDRESS:\s*(.+)/);
   v.nature_of_business_activities = get(t, /BUSINESS ACTIVITY:\s*(.+)/);
-  v.quote_valid_till = date(get(t, /Quote Valid Till\s+(.+)/));
+  v.quote_valid_till = date(get(t, /Quote Valid Till\s+(.+)/)) || date(get(t, /Valid till\s+(\d{1,2}\s*\/\s*\d{1,2}\s*\/\s*\d{4})/));
   const pp = t.match(/POLICY PERIOD:\s*(.+?) to (.+)/); if (pp) v.period_of_insurance = `${date(pp[1])} to ${date(pp[2])}`;
-  v.quote_date = date(get(t, /\nDate\s*[–-]\s*(\d{1,2}\s*\w+\s*\d{4})/));
+  v.quote_date = date(get(t, /\nDate\s*[–-]\s*(\d{1,2}\s*\w+\s*\d{4})/)) || date(get(t, /\nDate:\s*(\d{1,2}\s*\/\s*\d{1,2}\s*\/\s*\d{4})/));
   v.policy_wording = get(t, /\nFORM:\s*(.+)/);
   v.policy_type = "Claims made";
   const ter = get(t, /JURISDICTION:\s*(.+)/);
-  const epliTJ = get(t, /Employment Practices Breach \(T&J\s*:\s*([^)]+)\)/i) || get(t, /Employment Practices Breach \(T&J\s*:\s*\n?([^)]+)\)/i);
+  let epliTJ = get(t, /Employment Practices? Breach \(T&J\s*:\s*([^)]+)\)/i) || get(t, /Employment Practices? Breach \(T&J\s*:\s*\n?([^)]+)\)/i);
+  if (!epliTJ) epliTJ = get(t, /Employment Practice(?:s)? Liability[\s\S]*?\(T&J\s*:\s*([^)]+)\)/i);
   if (ter) { v.territory = ter + (epliTJ ? `; Entity EPLI: ${epliTJ.replace(/\s+/g, " ").trim()}` : ""); v.jurisdiction = v.territory; }
-  const lol = num(get(t, /LIMIT OF LIABILITY\s*\n?\s*INR\s*([\d,]+)/i));
+  // LOL & premium — standard pattern first
+  let lol = num(get(t, /LIMIT OF LIABILITY\s*\n?\s*INR\s*([\d,]+)/i));
   const cap = get(t, /lead line capacity restricted to (\d+%)/i);
   if (cap) iss.push(`Tata AIG's share is restricted to ${cap} (co-insurance) – confirm who carries the balance.`);
-  const premium = num(get(t, /PREMIUM\s*\d?\s*\n?\s*INR\s*([\d,]+)/i));
-  // sub-limits table
+  let premium = num(get(t, /PREMIUM\s*\d?\s*\n?\s*INR\s*([\d,]+)/i));
+  // Fallback: OPTION table (Hi-Tech format)
+  if (lol == null && isIC) {
+    const optSec = between(t, /\nOPTION\b/i, /\nFORM:/i);
+    // position-based text: LOL and premium on the same line
+    const sameLine = optSec.match(/INR\s*([\d,]+)\s+INR\s*([\d,]+)/);
+    if (sameLine) { lol = num(sameLine[1]); premium = num(sameLine[2]); if (premium > lol) [lol, premium] = [premium, lol]; }
+    else {
+      // stream order: standalone INR lines (not followed by "each"/"per"/"claim"/"Sec")
+      const standalone = [];
+      for (const m of optSec.matchAll(/^\s*INR\s+([\d,]+)\s*$/gm)) standalone.push(num(m[1]));
+      if (standalone.length >= 2) { lol = Math.max(...standalone); premium = Math.min(...standalone); }
+      else if (standalone.length === 1) lol = standalone[0];
+    }
+  }
+  // sub-limits table (standard format)
   const sl = between(t, /SUB-? ?LIMITS OF/i, /ADDITIONAL LIMITS/i).replace(/\n(?!\([a-z]\))/g, " ");
   const S = re => { const m = sl.match(re); return m ? limText(m[1], lol) : null; };
-  const sec = S(/Company Securities[^\n]*?\)\s*(Policy Limits?|\d+%[^\n(]*|INR [\d,]+)/i);
+  // INSURANCE COVERS table (Hi-Tech format)
+  const ic = isIC ? between(t, /INSURANCE COVERS/i, /\nEXTENSIONS/i) : "";
+  const IC = re => { const m = ic.match(re); return m ? m[1].replace(/\s+/g, " ").trim() : null; };
+  const sec = S(/Company Securities[^\n]*?\)\s*(Policy Limits?|\d+%[^\n(]*|INR [\d,]+)/i)
+           || IC(/Company Securities[^\n]*?\s+(\d+%\s*of LOL|Policy Limits?)\b/i);
   const epli = S(/Employment Practices Breach[^\n]*?\)\s*(Policy Limits?|\d+%[^\n(]*|INR [\d,]+)/i);
-  v.insuring_clauses = `1.1 D&O; 1.2 Company Securities (India) – ${sec || "not stated"}; 1.3 Company EPL – ${epli || "not stated"}`;
+  // Hi-Tech: EPLI is in endorsements, not INSURANCE COVERS table
+  const epliEnd = isIC ? get(t, /Company Employment Practice(?:s)? Liability Cover[^\n]*?INR\s*([\d,]+)/i) : null;
+  v.insuring_clauses = `1.1 D&O; 1.2 Company Securities (India) – ${sec || "not stated"}; 1.3 Company EPL – ${epli || (epliEnd ? inr(num(epliEnd)) + " aggregate" : "not stated")}`;
   const rce = S(/Regulatory Crisis Event Costs\s*(Policy Limits?|\d+%[^\n(]*|INR [\d,]+)/i);
-  v.legal_representation_investigation_cost = (x => x ? "Investigation Costs: " + x : null)(S(/\(ii\)\s*Investigation Costs\s*(Policy Limits?|\d+%[^\n(]*|INR [\d,]+)/i));
+  v.legal_representation_investigation_cost = (x => x ? "Investigation Costs: " + x : null)(
+    S(/\(ii\)\s*Investigation Costs\s*(Policy Limits?|\d+%[^\n(]*|INR [\d,]+)/i)
+    || IC(/Investigation\s+(Policy Limits?)/i)
+  );
   v.emergency_costs = S(/Emergency Costs\s*(Policy Limits?|\d+%[^\n(]*|INR [\d,]+)/i);
-  v.public_relation_cost = S(/Public Relation Expenses\s*(Policy Limits?|\d+%[^\n(]*|INR [\d,]+)/i);
+  if (!v.emergency_costs) { const ecm = get(t, /Emergency cos\s*ts?\s*(?:cover\s*)?sub[- ]?limited to\s*[–-]?\s*INR\s*([\d,]+)/i); if (ecm) v.emergency_costs = inr(num(ecm)) + " aggregate"; }
+  v.public_relation_cost = S(/Public Relation Expenses\s*(Policy Limits?|\d+%[^\n(]*|INR [\d,]+)/i)
+                        || IC(/Public Relations? Expenses\s+(Policy Limits?)/i);
   v.tax_liability_cover = S(/Tax Liability\s*(Policy Limits?|\d+%[^\n(]*|INR [\d,]+)/i);
   v.mitigation_costs = S(/Mitigation\s*(Policy Limits?|\d+%[^\n(]*|INR [\d,]+)/i);
-  v.asset_liberty_costs = S(/Assets and Liberty\s*(Policy Limits?|\d+%[^\n(]*|INR [\d,]+)/i);
-  v.extradition_costs = S(/Extradition\s*(Policy Limits?|\d+%[^\n(]*|INR [\d,]+)/i);
-  v.civil_fines_penalties = S(/Civil Fines and Civil Penalties\s*(Policy Limits?|\d+%[^\n(]*|INR [\d,]+)/i);
+  v.asset_liberty_costs = S(/Assets? and Liberty\s*(Policy Limits?|\d+%[^\n(]*|INR [\d,]+)/i)
+                       || IC(/Asset\s*&\s*Liberty\s+(Policy Limits?)/i);
+  v.extradition_costs = S(/Extradition\s*(Policy Limits?|\d+%[^\n(]*|INR [\d,]+)/i)
+                     || IC(/Extradition\s+(Policy Limits?)/i);
+  v.civil_fines_penalties = S(/Civil Fines and Civil Penalties\s*(Policy Limits?|\d+%[^\n(]*|INR [\d,]+)/i)
+                         || IC(/Civil Fines\s*&\s*Penalties\s+(Policy Limits?)/i);
   const spc = S(/Specialist Counsel\s*(Policy Limits?|\d+%[^\n(]*|INR [\d,]+)/i); if (spc) v.defence_costs_legal_fees = "Specialist Counsel: " + spc;
   const deriv = S(/Derivative Demands\s*(Policy Limits?|\d+%[^\n(]*|INR [\d,]+)/i);
   const ccm = get(t, /Company Crisis Management Costs\s*INR\s*([\d,]+)/i);
-  v.crisis_expenses = [rce && "Regulatory Crisis Event: " + rce, ccm && "Company Crisis Management: " + inr(num(ccm))].filter(Boolean).join("; ") || null;
+  const rceHL = isIC && !rce ? /Regulatory Crisis Response Cost/i.test(t) : false;
+  v.crisis_expenses = [(rce ? "Regulatory Crisis Event: " + rce : rceHL ? "Regulatory Crisis Response Cost (Covered under Investigation Costs)" : null), ccm && "Company Crisis Management: " + inr(num(ccm))].filter(Boolean).join("; ") || null;
   if (epli) v.entity_epli = epli + (epliTJ ? " – " + epliTJ.replace(/\s+/g, " ").trim() : "");
-  // additional limits & excess
+  else if (epliEnd) v.entity_epli = inr(num(epliEnd)) + " aggregate" + (epliTJ ? " – " + epliTJ.replace(/\s+/g, " ").trim() : "");
+  // NED from INSURANCE COVERS table
+  if (isIC) { const nedM = t.match(/INR\s*([\d,]+)\s*per NED\s*&?\s*INR\s*([\d,]+)/i); if (nedM) v.special_excess_protection_for_non_execut = `${inr(num(nedM[1]))} per NED & ${inr(num(nedM[2]))} aggregate`; }
+  // Outside directorship from INSURANCE COVERS
+  if (isIC && /Outside Directorship\s+Policy Limits/i.test(ic)) v.outside_directorship = "Covered (Policy Limits)";
+  // additional limits & excess (standard format)
   const bipd = get(t, /Bodily Injury & Property Damage Costs\s*INR\s*([\d,]+)/i); if (bipd) v.osha_cover = `BI/PD Costs: ${inr(num(bipd))} (additional limit)`;
   const env = get(t, /Environmental Violation\s*INR\s*([\d,]+)/i); if (env) v.pollution_defence_costs = `Environmental Violation: ${inr(num(env))} (additional limit)`;
   const exc = get(t, /Individual Excess Limit\s*INR\s*([\d,]+)/i); if (exc) v.special_excess_protection_for_non_execut = `${inr(num(exc))} per director (excess limit protection)`;
-  // retentions
+  // retentions (standard format)
   const R = re => num(get(t, re));
   v.directors_officers_1_1 = /no Retention shall be applicable to\s*Non-? ?Indemnifiable Loss/i.test(t) ? "Nil (non-indemnifiable loss)" : null;
   const oth = between(t, /For any other Insured Event/i, /If more than one Retention/i);
@@ -832,27 +872,59 @@ function tata(t0) {
   v.epli_india = ded(R(/INR\s*([\d,]+)\s*Each and every\s*\n?\s*Entity EPLI claim\s*[–-]\s*India/i));
   const er = R(/INR\s*([\d,]+)\s*Each and every\s*\n?\s*Entity EPLI claim\s*[–-]\s*ROW/i); if (er != null) v.epli_row = ded(er) + " (excl. US/Canada)";
   const es = R(/INR\s*([\d,]+)\s*Each and every\s*\n?\s*Entity Securities claim/i); if (es != null) v.entity_securities_1_3_india_row_usa = `${ded(es)} India only`;
+  // Fallback: OPTION table retentions (Hi-Tech format)
+  if (isIC && v.company_reimbursement_india == null) {
+    const optSec = between(t, /\nOPTION\b/i, /\nFORM:/i);
+    if (/Sec A:\s*NIL/i.test(optSec)) v.directors_officers_1_1 = "Nil";
+    const retIndia = num(get(optSec, /INR\s*([\d,]+)\s*Each and every\s*\n?\s*claim\s*[–-]\s*India/i));
+    if (retIndia != null) v.company_reimbursement_india = ded(retIndia);
+    const retROW = num(get(optSec, /INR\s*([\d,]+)\s*Each and every\s*\n?\s*claim\s*[–-]\s*ROW/i));
+    if (retROW != null) v.company_reimbursement_row = ded(retROW);
+    const retSec = num(get(optSec, /INR\s*([\d,]+)\s*each and every\s*\n?\s*claim for Company Security/i));
+    if (retSec != null) v.entity_securities_1_3_india_row_usa = ded(retSec) + " India only";
+    const retEPLI = num(get(optSec, /INR\s*([\d,]+)\s*Each and every\s*\n?\s*Entity EPLI claim/i));
+    if (retEPLI != null) v.epli_india = ded(retEPLI);
+  }
   v.continuity_pending_litigation_date = get(t, /CONTINUITY DATE\s*(.+)/i);
+  // Extensions (standard format)
   v.extended_reporting_period = get(t, /\nDISCOVERY\s*(.+)/i);
   v.automatic_acquisition_of_new_subsidiarie = get(t, /AUTOMATIC NEW\s*\n?\s*SUBSIDIARY\s*(.+)/i);
-  // endorsement bullets
-  const eb = between(t, /\nENDORSEMENTS/i, /SPECIAL\s*\n?\s*CONDITIONS/i);
+  // EXTENSIONS section fallback (Hi-Tech format)
+  if (isIC) {
+    // position-based text: label and value on same line
+    if (!v.automatic_acquisition_of_new_subsidiarie) { const ns = get(t, /New Subsidiaries\s+([\d%][^\n]*)/i); if (ns) v.automatic_acquisition_of_new_subsidiarie = ns.trim(); }
+    if (!v.extended_reporting_period) { const bp = get(t, /Bilateral Discovery Period\s+(\d[^\n]*)/i); if (bp) v.extended_reporting_period = bp.trim(); }
+    if (!v.discovery_period_for_retired_directors) { const ro = get(t, /Run-?off for Retired\/Resigned\s*\n?\s*Directors?\s+(Lifetime|[\d][^\n]*)/i); if (ro) v.discovery_period_for_retired_directors = ro.trim(); }
+    // stream order fallback: labels before CONDITIONS, values after CONDITIONS (positional match)
+    if (!v.automatic_acquisition_of_new_subsidiarie || !v.extended_reporting_period) {
+      const condSec = between(t, /\nCONDITIONS\b/i, /\nTATA AIG GENERAL/i);
+      const condLines = condSec.split(/\n/).map(s => s.trim()).filter(Boolean);
+      if (!v.automatic_acquisition_of_new_subsidiarie && condLines[0]) v.automatic_acquisition_of_new_subsidiarie = condLines[0];
+      if (!v.extended_reporting_period && condLines[1]) v.extended_reporting_period = condLines[1];
+      if (!v.discovery_period_for_retired_directors && condLines[2]) v.discovery_period_for_retired_directors = condLines[2];
+    }
+  }
+  // endorsement bullets — end boundary includes Hi-Tech format (OTHER COVERAGE instead of SPECIAL CONDITIONS)
+  const eb = between(t, /\nENDORSEMENTS/i, /SPECIAL\s*\n?\s*CONDITIONS|OTHER COVERAGE/i);
   const B = re => get(eb, re);
   const ms = B(/Major Shareholder exclusion\s*[–-]\s*(\d+%)/i); if (ms) v.major_shareholder_exclusion = ms;
   const kr = B(/Kidnap Response[^\n]*?(\d+)%\s*of limit/i); if (kr) v.kidnap_response_cover = pctOfLoi(+kr, lol);
+  if (!v.kidnap_response_cover) { const krAmt = B(/Kidnap Response[^\n]*?INR\s*([\d,]+)/i); if (krAmt) v.kidnap_response_cover = inr(num(krAmt)) + " aggregate"; }
   if (/Employed Lawyers/i.test(eb)) v.employed_lawyers = "Covered";
   const ps = B(/Psychological Support[^\n]*?INR\s*([\d,]+)/i); if (ps) v.counselling_expenses = `${inr(num(ps))} aggregate`;
   const sr = B(/Self-? ?Report[^\n]*?INR\s*([\d,]+)/i); if (sr) v.self_report_investigation_cost = inr(num(sr));
   const pa = B(/Prior Acts Exclusion\s*[–-]\s*([^\n]+(?:\n(?!•)[^\n]+)?)/i); if (pa) v.retroactive_date = pa.replace(/\s+/g, " ").replace(/TAGIC/, "Tata AIG");
   v.specific_exclusions = eb.split(/\n?•\s*/).map(x => x.replace(/\s+/g, " ").trim()).filter(x => /exclusion|sanctions/i.test(x)).map(x => x.replace(/\s*[–-]\s.*$/, "").replace(/ with carve back.*$/i, " (carve-back)")).join("; ") || null;
+  // FCPA from endorsements (Hi-Tech has UK Bribery and US FCPA as separate bullet with sub-limit)
+  if (!v.foreign_corrupt_practices_act_fcpa_uk_br) { const fcpa = get(eb, /UK Bribery and US FCPA[^\n]*?INR\s*([\d,]+)/i); if (fcpa) v.foreign_corrupt_practices_act_fcpa_uk_br = `Covered – ${inr(num(fcpa))} aggregate`; }
   // highlights
   const hl = between(t, /OTHER COVERAGE/i, /SUBJECT TO/i);
-  if (/Lifetime Run Off/i.test(hl)) v.discovery_period_for_retired_directors = "Lifetime run-off";
+  if (/Lifetime Run Off/i.test(hl) && !v.discovery_period_for_retired_directors) v.discovery_period_for_retired_directors = "Lifetime run-off";
   if (/Foreign Corrupt Practices/i.test(hl)) v.foreign_corrupt_practices_act_fcpa_uk_br = "Covered (within Civil Fines 2.12" + (v.civil_fines_penalties ? " – " + v.civil_fines_penalties : "") + ")";
   if (/Severability/i.test(hl)) v.severability = "Covered";
   if (/Order of payment/i.test(hl)) v.order_of_payment_allocation_clause = "Covered";
-  if (/Non-? ?Cancellable/i.test(hl)) { v.non_cancellation_clause = "Non-cancellable"; v.cancellation_of_policy = "Non-cancellable"; }
-  if (/Outside Entity/i.test(hl)) v.outside_directorship = "Outside Entity Indemnification (as per policy)";
+  if (/Non\s*-?\s*[Cc]ancellable|Non\s*-?\s*[Rr]escindable/i.test(hl)) { v.non_cancellation_clause = "Non-cancellable"; v.cancellation_of_policy = "Non-cancellable"; }
+  if (/Outside Entity/i.test(hl) && !v.outside_directorship) v.outside_directorship = "Outside Entity Indemnification (as per policy)";
   if (/knowledge of Risk Manager/i.test(hl)) v.control_group_clause_knowledge_of_occure = "Covered (knowledge of Risk Manager / General Counsel)";
   const subj = between(t, /PRIOR TO BINDING/i, /Tata AIG General Insurance Company Limited:/i);
   v.subjectivities = subj.split(/\n?•\s*/).slice(1).map(x => x.replace(/\s+/g, " ").trim()).filter(Boolean).join("; ") || null;
@@ -860,6 +932,8 @@ function tata(t0) {
   if (/%/.test(v.legal_representation_investigation_cost || "")) iss.push(`Investigation Costs are sub-limited to ${v.legal_representation_investigation_cost.replace("Investigation Costs: ", "")}.`);
   if (/Territory Restriction Endorsement/i.test(t)) iss.push("A Territory Restriction Endorsement applies – check its wording.");
   v.insured_name = insured;
+  // fix common pdf.js word-split artifacts in all extracted string values
+  for (const k of Object.keys(v)) { if (typeof v[k] === "string") v[k] = fixSplits(v[k]); }
   return { insurer: "Tata AIG", insured, lol, premium, values: v, extraIssues: iss };
 }
 
